@@ -10,6 +10,7 @@
 
 * 🚀 基于 Node.js 实现，运行开销低
 * 🔌 支持 VLESS over WebSocket
+* 📶 支持 VLESS UDP 转发（长度帧拆包/组包，安卓客户端 DNS 等 UDP 流量可用）
 * 🔐 UUID 身份认证
 * 🌐 支持 IPv4 / IPv6 / 域名目标地址
 * 🐳 原生支持 Docker
@@ -45,7 +46,7 @@
 │  VLESS WS Server │
 └────────┬─────────┘
          │
-         │ TCP
+         │ TCP / UDP
          ▼
 ┌──────────────────┐
 │    目标服务器     │
@@ -54,13 +55,13 @@
 
 客户端首先通过 WebSocket 与 `node-ws-lite` 建立连接。
 
-服务端验证 VLESS UUID 后，根据 VLESS 请求中的目标地址建立 TCP 连接，并将数据在：
+服务端验证 VLESS UUID 后，根据 VLESS 请求中的目标地址建立 TCP 或 UDP 连接，并将数据在：
 
 ```text
-WebSocket ⇄ TCP
+WebSocket ⇄ TCP / UDP
 ```
 
-之间进行双向转发。
+之间进行双向转发。UDP 载荷采用 VLESS 长度帧（2 字节大端长度 + 数据包），服务端负责拆包/组包与跨 WebSocket 消息分片重组，120 秒空闲超时自动清理。安卓客户端（如 v2rayNG）全局 VPN 模式下的 DNS 查询走 UDP，需要服务端支持 UDP 才能正常上网。
 
 ---
 
@@ -83,11 +84,16 @@ WebSocket ⇄ TCP
 
 ```text
 node-ws-lite/
+├── .github/workflows/build-image.yml
 ├── Dockerfile
 ├── docker-compose.yml
 ├── package.json
 ├── package-lock.json
 ├── index.js
+├── _index.js
+├── index.html
+├── addressesapi.txt
+├── addressescsv.csv
 ├── .env.example
 ├── .gitignore
 ├── .dockerignore
@@ -676,7 +682,7 @@ HTTP Server
        创建 TCP Connection
               │
               ▼
-      WebSocket ⇄ TCP
+      WebSocket ⇄ TCP / UDP
 ```
 
 VLESS 请求支持：
@@ -706,7 +712,7 @@ TCP → WebSocket
 | WebSocket | ws                         |
 | 协议        | VLESS                      |
 | 传输        | WebSocket                  |
-| 出站        | TCP                        |
+| 出站        | TCP / UDP                  |
 | 容器        | Docker                     |
 | 编排        | Docker Compose             |
 | 反向代理      | Nginx / Cloudflare / Caddy |

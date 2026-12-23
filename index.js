@@ -2,6 +2,8 @@
 
 const http = require("http");
 const net = require("net");
+const dgram = require("dgram");
+const dns = require("dns");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
@@ -194,7 +196,10 @@ function parseVlessRequest(message) {
 
   const command = buf[offset];
 
-  if (command !== 0x01) {
+  if (
+    command !== 0x01 &&
+    command !== 0x02
+  ) {
     throw new Error(
       `unsupported VLESS command: ${command}`
     );
@@ -326,6 +331,7 @@ function parseVlessRequest(message) {
 
   return {
     version,
+    command,
     host,
     port,
     initialData:
@@ -791,6 +797,338 @@ const wss =
   });
 
 /* =========================================================
+ * VLESS UDP 连接处理
+ *
+ * VLESS UDP 载荷采用长度帧：
+ *   2 字节大端长度 + UDP 数据包
+ * 响应同样采用长度帧（响应头 version/addons 之后）。
+ * ======================================================= */
+
+function handleVlessUdpConnection(
+  ws,
+  request
+) {
+  const {
+    version,
+    host,
+    port,
+    initialData,
+  } = request;
+
+  console.log(
+    `VLESS UDP CONNECT ${host}:${port}`
+  );
+
+  let closed = false;
+  let socket = null;
+  let ready = false;
+  let buffer = Buffer.alloc(0);
+  let pending = [];
+  let pendingBytes = 0;
+  let idleTimer = null;
+
+  function cleanup(reason) {
+    if (closed) {
+      return;
+    }
+
+    closed = true;
+
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+
+    if (reason) {
+      console.log(
+        `UDP connection cleanup ${host}:${port} (${reason})`
+      );
+    }
+
+    if (socket) {
+      try {
+        socket.removeAllListeners();
+      } catch (_) {}
+
+      try {
+        socket.close();
+      } catch (_) {}
+
+      socket = null;
+    }
+
+    pending = [];
+    pendingBytes = 0;
+    buffer = Buffer.alloc(0);
+
+    try {
+      if (
+        ws.readyState === ws.OPEN ||
+        ws.readyState === ws.CONNECTING
+      ) {
+        ws.close();
+      }
+    } catch (_) {}
+  }
+
+  function armIdleTimer() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+    }
+
+    idleTimer = setTimeout(
+      () => cleanup("udp idle timeout"),
+      120000
+    );
+
+    if (idleTimer.unref) {
+      idleTimer.unref();
+    }
+  }
+
+  function sendPacket(packet) {
+    if (closed || !socket || !ready) {
+      return;
+    }
+
+    armIdleTimer();
+
+    socket.send(packet, (error) => {
+      if (error && !closed) {
+        console.error(
+          `UDP SEND ERROR ${host}:${port}: ${error.message}`
+        );
+        cleanup("udp send error");
+      }
+    });
+  }
+
+  function queueOrSend(packet) {
+    if (ready) {
+      sendPacket(packet);
+      return;
+    }
+
+    if (
+      pending.length >= 100 ||
+      pendingBytes + packet.length > 1024 * 1024
+    ) {
+      cleanup("udp pending queue overflow");
+      return;
+    }
+
+    pending.push(packet);
+    pendingBytes += packet.length;
+  }
+
+  function processData(chunk) {
+    if (closed || !chunk || chunk.length === 0) {
+      return;
+    }
+
+    armIdleTimer();
+
+    buffer = buffer.length
+      ? Buffer.concat([buffer, chunk])
+      : Buffer.from(chunk);
+
+    while (buffer.length >= 2) {
+      const packetLength =
+        buffer.readUInt16BE(0);
+
+      if (packetLength === 0) {
+        buffer = buffer.subarray(2);
+        continue;
+      }
+
+      if (buffer.length < 2 + packetLength) {
+        break;
+      }
+
+      const packet = Buffer.from(
+        buffer.subarray(2, 2 + packetLength)
+      );
+
+      buffer = buffer.subarray(
+        2 + packetLength
+      );
+
+      queueOrSend(packet);
+
+      if (closed) {
+        return;
+      }
+    }
+
+    if (buffer.length > 65537) {
+      cleanup("udp frame buffer overflow");
+    }
+  }
+
+  /*
+   * VLESS response header
+   */
+  try {
+    if (ws.readyState !== ws.OPEN) {
+      cleanup("websocket not open");
+      return;
+    }
+
+    ws.send(
+      Buffer.from([version, 0x00])
+    );
+  } catch (error) {
+    console.error(
+      `WebSocket UDP response error: ${error.message}`
+    );
+    cleanup("websocket response failed");
+    return;
+  }
+
+  ws.on("message", (message) => {
+    processData(
+      Buffer.isBuffer(message)
+        ? message
+        : Buffer.from(message)
+    );
+  });
+
+  ws.once("close", () => {
+    cleanup("websocket closed");
+  });
+
+  ws.once("error", (error) => {
+    if (!closed) {
+      console.error(
+        `WebSocket UDP ERROR ${host}:${port}: ${error.message}`
+      );
+    }
+    cleanup("websocket error");
+  });
+
+  armIdleTimer();
+  processData(initialData);
+
+  function startSocket(address, family) {
+    if (closed) {
+      return;
+    }
+
+    try {
+      socket = dgram.createSocket(
+        family === 6 ? "udp6" : "udp4"
+      );
+    } catch (error) {
+      console.error(
+        `UDP socket create error ${host}:${port}: ${error.message}`
+      );
+      cleanup("udp socket create failed");
+      return;
+    }
+
+    socket.on("message", (message) => {
+      if (closed) {
+        return;
+      }
+
+      armIdleTimer();
+
+      if (ws.readyState !== ws.OPEN) {
+        cleanup("websocket not open");
+        return;
+      }
+
+      const frame = Buffer.allocUnsafe(
+        2 + message.length
+      );
+      frame.writeUInt16BE(message.length, 0);
+      message.copy(frame, 2);
+
+      try {
+        ws.send(frame);
+      } catch (error) {
+        console.error(
+          `WebSocket UDP send error ${host}:${port}: ${error.message}`
+        );
+        cleanup("websocket send failed");
+      }
+    });
+
+    socket.on("error", (error) => {
+      if (!closed) {
+        console.error(
+          `UDP ERROR ${host}:${port}: ${error.message}`
+        );
+      }
+      cleanup("udp error");
+    });
+
+    socket.once("close", () => {
+      if (!closed) {
+        cleanup("udp socket closed");
+      }
+    });
+
+    try {
+      socket.connect(port, address, () => {
+        if (closed) {
+          return;
+        }
+
+        ready = true;
+        console.log(
+          `UDP CONNECTED ${host}:${port}`
+        );
+
+        const queued = pending;
+        pending = [];
+        pendingBytes = 0;
+
+        for (const packet of queued) {
+          sendPacket(packet);
+          if (closed) {
+            return;
+          }
+        }
+      });
+    } catch (error) {
+      console.error(
+        `UDP connect error ${host}:${port}: ${error.message}`
+      );
+      cleanup("udp connect failed");
+    }
+  }
+
+  const ipFamily = net.isIP(host);
+
+  if (ipFamily) {
+    startSocket(host, ipFamily);
+  } else {
+    dns.lookup(
+      host,
+      { verbatim: true },
+      (error, address, family) => {
+        if (closed) {
+          return;
+        }
+
+        if (error || !address) {
+          console.error(
+            `UDP DNS lookup error ${host}: ${
+              error ? error.message : "no address"
+            }`
+          );
+          cleanup("udp dns lookup failed");
+          return;
+        }
+
+        startSocket(address, family);
+      }
+    );
+  }
+}
+
+/* =========================================================
  * VLESS TCP 连接处理
  * ======================================================= */
 
@@ -822,6 +1160,14 @@ function handleVlessConnection(
       }
     } catch (_) {}
 
+    return;
+  }
+
+  if (request.command === 0x02) {
+    handleVlessUdpConnection(
+      ws,
+      request
+    );
     return;
   }
 
